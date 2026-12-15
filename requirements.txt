@@ -6,3 +6,6 @@ pillow>=10.0
 jupyter>=1.0
 diffusers>=0.30
 huggingface_hub>=0.20
+torchvision>=0.15
+torch-fidelity>=0.3
+transformers>=4.40

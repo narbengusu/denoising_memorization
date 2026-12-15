@@ -6,6 +6,7 @@ src/
   baselines/              AMG, Broken Memories, SPELL
   models/                 per-model loading, samplers and metrics
   data/                   CIFAR-10 and CelebA-HQ loaders
+  evaluation/             SSCD copy scores, FID and Vendi
   plotting/wsstyle.py     paper style: fonts, sizes, method names and colours
 experiments/              one folder per experiment, numbered steps, each with a README
 supplementary_figures/    model-free figures
@@ -23,7 +24,7 @@ Run each experiment's steps in order. Experiments are independent of each other.
 - [`sinusoid`](experiments/sinusoid/README.md), with its [ablations](experiments/sinusoid/ablations/README.md)
 - [`cifar10_openai`](experiments/cifar10_openai/README.md)
 - [`celeba_hq`](experiments/celeba_hq/README.md)
-- [`fidelity_summary`](experiments/fidelity_summary/README.md): 2000-seed memorization (SSCD) and fidelity (FID, Vendi) for CIFAR-10 and CelebA-HQ
+- 2000-seed memorization (SSCD) and fidelity (FID, Vendi): [`cifar10_openai/fidelity`](experiments/cifar10_openai/fidelity/README.md), [`celeba_hq/fidelity`](experiments/celeba_hq/fidelity/README.md)
 
 The supplementary figures are produced by `python supplementary_figures/finite_sample_resolution.py` and `python supplementary_figures/fisher_rao_field.py`.
 
