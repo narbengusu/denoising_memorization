@@ -15,9 +15,16 @@ checkpoints/
 pretrained/
 trained_data/
 
-# run caches and CSV outputs of the experiments: regenerable
-experiments/*/cache/
-experiments/*/results/
+# run caches and CSV outputs of the experiments, at any depth: regenerable
+cache/
+results/
+
+# private notes and paper sources (kept outside git)
+notes/
+paper/
+
+# Stable Diffusion figures: not tracked for now
+all_figures/sd_*.pdf
 
 # OpenAI's improved-diffusion, cloned unmodified by src/models/iddpm.py
 external/
