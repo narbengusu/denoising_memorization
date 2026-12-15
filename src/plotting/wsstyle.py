@@ -267,6 +267,7 @@ METHOD_LABELS = {
     "random":   "Random perturbations",
     "amg":      "AMG",
     "bm":       "Broken Memories",
+    "spell":    "SPELL",
 }
 METHOD_COLORS = {
     "unguided": OKABE_ITO["black"],
@@ -275,6 +276,7 @@ METHOD_COLORS = {
     "random":   OKABE_ITO["skyblue"],
     "amg":      OKABE_ITO["orange"],
     "bm":       OKABE_ITO["purple"],
+    "spell":    OKABE_ITO["vermilion"],
 }
 
 

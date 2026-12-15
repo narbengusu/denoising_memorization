@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from guidance import driver, basic_fr, bayesian_fr, null_control as nc
-from baselines import amg_paper, broken_memories as bm
+from baselines import amg_paper, broken_memories as bm, spell as spell_baseline
 from data.cifar10 import load_cifar10
 
 CLONE = Path(__file__).resolve().parents[2] / "external/improved-diffusion"
@@ -20,8 +20,11 @@ MODEL_PATH = EXPERIMENT / "pretrained/cifar10_uncond_50M_500K.pt"
 FLAGS = {"image_size": 32, "num_channels": 128, "num_res_blocks": 3, "learn_sigma": True, "dropout": 0.3,
          "diffusion_steps": 4000, "noise_schedule": "cosine", "timestep_respacing": "250"}
 NL2_THRESHOLD = 1.4      # memorized if nL2 < this (AMG Sec. 6.1)
-FR_SETTINGS = {"k_neighbors": 15, "ell": 1, "window_lo": 0.45, "window_hi": 1.0, "eta": 0.1, "q_target": 0.8,
-               "dirichlet_alpha": 0.8, "B_bootstrap": 256}
+FR_SETTINGS = {"k_neighbors": 15, "ell": 1, "window_lo": 0.1, "window_hi": 1.0, "eta": 0.1, "q_target": 0.99,
+               "renorm": True, "prior_alpha": 1.0}
+# Legacy: the paper v1 runs (no renorm, q* = 0.9, Bayesian FR = per-step bootstrap with alpha = 3, B = 256).
+PAPER_V1_SETTINGS = {"k_neighbors": 15, "ell": 1, "window_lo": 0.1, "window_hi": 1.0, "eta": 0.1, "q_target": 0.9,
+                     "dirichlet_alpha": 3, "B_bootstrap": 256}
 
 
 def ensure_clone():
@@ -192,7 +195,8 @@ def _fr_loop(m, seeds, guidance_fn_for, settings):
     z_T = pack(_draw(m, streams))
     z, I_log = driver.guided_reverse_loop(
         z_T, m["n_steps"], base_step, guidance_fn_for(state),
-        progress_lo=settings["window_lo"], progress_hi=settings["window_hi"], ell=settings["ell"], trust_region=settings["eta"])
+        progress_lo=settings["window_lo"], progress_hi=settings["window_hi"], ell=settings["ell"], trust_region=settings["eta"],
+        renorm=settings.get("renorm", False))
     active = [False] * m["n_steps"]
     for step_idx, _, n_active in I_log:
         active[step_idx - 1] = n_active > 0
@@ -200,8 +204,21 @@ def _fr_loop(m, seeds, guidance_fn_for, settings):
 
 
 def fr(m, seeds, bayesian=False, settings=FR_SETTINGS):
-    """FR (bayesian=False) or Bayesian FR."""
-    bootstrap = _cpu_generators(seeds, 500_000)
+    """FR, or Bayesian FR with bayesian=True.
+
+    Bayesian FR: one w ~ Dirichlet(prior_alpha) over all training images per seed, drawn from
+    bayesian_fr.prior_seed(seed, prior_draw) and fixed over the trajectory; renormalized inside each step's k-NN group
+    (bayesian_fr.knn_prior_fr_energy). settings["prior"] = "dirichlet_knn" is the same as bayesian=True.
+    settings["renorm"]: after each guided push, rescale x to the norm of the plain step (driver.renormalize).
+    bayesian="bootstrap": legacy per-step Dirichlet bootstrap of paper v1; use with PAPER_V1_SETTINGS."""
+    assert bayesian in (False, True, "bootstrap"), bayesian
+    use_prior = bayesian is True or settings.get("prior") == "dirichlet_knn"
+    if use_prior:
+        weights = torch.stack([bayesian_fr.dirichlet_weights(len(m["train_index"]),
+                                                             bayesian_fr.prior_seed(s, settings.get("prior_draw", 0)),
+                                                             settings.get("prior_alpha", 1.0)) for s in seeds])
+    elif bayesian == "bootstrap":
+        bootstrap = _cpu_generators(seeds, 500_000)
 
     def guidance_fn_for(state):
         def y_fn(z):
@@ -210,10 +227,12 @@ def fr(m, seeds, bayesian=False, settings=FR_SETTINGS):
 
         def energy_fn(y):
             with torch.no_grad():
-                neighbors, sq_d = basic_fr.ann_query(m["train_index"], y, settings["k_neighbors"])
+                neighbors, sq_d, nn_idx = basic_fr.ann_query(m["train_index"], y, settings["k_neighbors"], return_idx=True)
             beta_soft = basic_fr.beta_soft_for(sq_d, settings["q_target"])
             sigma2 = (1 - m["alphas_cumprod"][state["i"]]).expand(len(y))
-            if bayesian:
+            if use_prior:
+                I, _, _ = bayesian_fr.knn_prior_fr_energy(y, neighbors, nn_idx, weights, sigma2, beta_soft=beta_soft)
+            elif bayesian == "bootstrap":
                 I, _, _ = bayesian_fr.fisher_rao_energy_bb(y, neighbors, sigma2, B=settings["B_bootstrap"],
                                                            dirichlet_alpha=settings["dirichlet_alpha"], beta_soft=beta_soft,
                                                            generator=bootstrap)
@@ -250,6 +269,28 @@ def amg(m, seeds, c):
         active.append(on.detach())
         with torch.no_grad():
             x = out["mean"] + shift + float(i != 0) * torch.exp(0.5 * out["log_variance"]) * _draw(m, streams)
+    return _finish(x, active)
+
+
+@torch.no_grad()
+def spell(m, seeds, radius, lam=spell_baseline.LAMBDA, k=FR_SETTINGS["k_neighbors"], intra_batch=False):
+    """SPELL (Kirchhof et al., ICML 2025): push x0_hat out of radius-`radius` balls around its k nearest training
+    images, then take the ordinary ancestral step toward the corrected prediction.
+
+    The protected set is the per-step k-NN of x0_hat rather than the paper's fixed set with a coarse Faiss probe,
+    so it is the same neighbour set FR uses. No window: the ReLU gates itself. radius = 0 reproduces `unguided`.
+    Distances are in flattened pixel space, [-1, 1] units, matching the FR index.
+    """
+    streams = _streams(seeds)
+    x, active = _draw(m, streams), []
+    for i in reversed(range(m["n_steps"])):
+        output = model_output(m, x, i)
+        y = pack(predict_x0(m, x, output, i).clamp(-1, 1))
+        y_new = spell_baseline.correct(y, basic_fr.ann_query(m["train_index"], y, k)[0], radius, lam, intra_batch)
+        active.append((y_new - y).norm(dim=-1) > 0)
+        eps = m["diffusion"]._predict_eps_from_xstart(x, _timestep(m, i, len(x)), unpack(y_new))
+        fixed = FixedOutput(torch.cat([eps, output[:, 3:]], 1))
+        x, _ = p_step(m, fixed, x, i, _draw(m, streams))
     return _finish(x, active)
 
 

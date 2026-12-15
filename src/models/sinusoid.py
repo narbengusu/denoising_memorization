@@ -1,5 +1,6 @@
-"""Sinusoid toy: 2-D VP-SDE score model on N atoms of y = 0.6 sin(2x), its Euler-Maruyama sampler, every method's
-sampler, and the metrics. Near-duplicate atoms (< MERGE_RADIUS apart; each set has a pair 0.011 apart) count as one."""
+"""Sinusoid toy: 2-D VP-SDE score model on N atoms of y = AMPLITUDE sin(w x) (w = 2 unless the checkpoint config sets
+"w"), its Euler-Maruyama sampler, every method's sampler, and the metrics. Near-duplicate atoms (< MERGE_RADIUS apart;
+the N = 20, w = 2 set has a pair 0.011 apart) count as one."""
 from pathlib import Path
 
 import torch
@@ -7,12 +8,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from guidance import driver, basic_fr, bayesian_fr, null_control as nc
-from baselines import amg_paper, broken_memories as bm
+from baselines import amg_paper, broken_memories as bm, spell as spell_baseline
 
 CHECKPOINTS = Path(__file__).resolve().parents[2] / "experiments/sinusoid/checkpoints"
 RATIO_THRESHOLD, MERGE_RADIUS = 1 / 3, 0.05
-FR_SETTINGS = {"k_neighbors": 5, "q_target": 0.9, "window_lo": 0.8, "window_hi": 1.0, "ell": 1,
-               "B_bootstrap": 256, "dirichlet_alpha": 1.0}
+AMPLITUDE, DEFAULT_W = 0.6, 2.0
+FR_SETTINGS = {"k_neighbors": 15, "q_target": 0.99, "window_lo": 0.8, "window_hi": 1.0, "ell": 1,
+               "renorm": True, "prior_alpha": 1.0}
+# Legacy: the paper v1 runs (k = 5, q* = 0.9, no renorm, Bayesian FR = per-step bootstrap with alpha = 1, B = 256).
+PAPER_V1_SETTINGS = {"k_neighbors": 5, "q_target": 0.9, "window_lo": 0.8, "window_hi": 1.0, "ell": 1,
+                     "B_bootstrap": 256, "dirichlet_alpha": 1.0}
 
 
 class ScoreNet(nn.Module):
@@ -29,14 +34,14 @@ class ScoreNet(nn.Module):
         return self.output_proj(h)
 
 
-def manifold(u):
-    return torch.stack([u, 0.6 * torch.sin(2 * u)], -1)
+def manifold(u, w=DEFAULT_W):
+    return torch.stack([u, AMPLITUDE * torch.sin(w * u)], -1)
 
 
 def curve_geometry(cfg, target):
     """Dense curve (past the sampled range), its arc length, the atoms' arc positions and atom-atom distances."""
     u = torch.linspace(-cfg["u_range"] - 0.5, cfg["u_range"] + 0.5, 40001)
-    curve = manifold(u)
+    curve = manifold(u, cfg.get("w", DEFAULT_W))
     arc = torch.cat([torch.zeros(1), (curve[1:] - curve[:-1]).norm(dim=-1).cumsum(0)])
     atoms = target.cpu()
     return dict(curve=curve, arc=arc, atom_arc=arc[torch.cdist(atoms, curve).argmin(1)], atom_dist=torch.cdist(atoms, atoms))
@@ -53,7 +58,7 @@ def load(N, checkpoint_dir=CHECKPOINTS):
     net.requires_grad_(False).eval()
     beta = lambda t: cfg["beta_min"] + t * (cfg["beta_max"] - cfg["beta_min"])
     alpha_bar = lambda t: torch.exp(-(cfg["beta_min"] * t + 0.5 * (cfg["beta_max"] - cfg["beta_min"]) * t ** 2))
-    return dict(N=N, cfg=cfg, device=device, target=target, net=net, beta=beta, alpha_bar=alpha_bar,
+    return dict(N=N, w=cfg.get("w", DEFAULT_W), cfg=cfg, device=device, target=target, net=net, beta=beta, alpha_bar=alpha_bar,
                 n_steps=cfg["n_steps"], dt=cfg["T"] / cfg["n_steps"], geometry=curve_geometry(cfg, target),
                 index=basic_fr.build_flat_index(target))
 
@@ -127,23 +132,42 @@ def _guided(run, seed, n, eta, guidance_fn_for, settings):
 
     z = torch.randn(n, 2, generator=g, device=run["device"])
     return driver.guided_reverse_loop(z, run["n_steps"], base, guidance_fn_for(hold), progress_lo=settings["window_lo"],
-                                      progress_hi=settings["window_hi"], ell=settings["ell"], trust_region=eta)[0].cpu()
+                                      progress_hi=settings["window_hi"], ell=settings["ell"], trust_region=eta,
+                                      renorm=settings.get("renorm", False))[0].cpu()
+
+
+def prior_weights(run, seed, n, settings=FR_SETTINGS):
+    """Bayesian FR's prior: one w ~ Dirichlet(prior_alpha) over the N atoms per sample [n, N], fixed over the
+    trajectory, from CPU generator bayesian_fr.prior_seed(seed, prior_draw)."""
+    return bayesian_fr.dirichlet_weights(run["N"], bayesian_fr.prior_seed(seed, settings.get("prior_draw", 0)),
+                                         settings.get("prior_alpha", 1.0), n=n)
 
 
 def fr(run, seed, n, eta, bayesian=False, settings=FR_SETTINGS):
-    """FR (bayesian=False) or Bayesian FR."""
+    """FR, or Bayesian FR with bayesian=True: per-sample Dirichlet prior (prior_weights), renormalized inside each
+    step's k-NN group (bayesian_fr.knn_prior_fr_energy). bayesian="bootstrap": legacy per-step bootstrap of paper v1;
+    use with PAPER_V1_SETTINGS."""
+    assert bayesian in (False, True, "bootstrap"), bayesian
     gb = _generator(run, seed + 1_000_000 + run["N"])
+    weights = prior_weights(run, seed, n, settings) if bayesian is True else None
 
     def guidance_fn_for(hold):
         def denoise(z):
             a = run["alpha_bar"](hold["t"])
             return (z - (1 - a)[:, None].sqrt() * run["net"](z, hold["t"])) / a[:, None].sqrt()
         beta_t = lambda: (1 - run["alpha_bar"](hold["t"])).clamp_min(1e-4)
-        energy = (bayesian_fr.make_knn_bayesian_fr_energy_fn(run["index"], settings["k_neighbors"], beta_t,
-                                                             B=settings["B_bootstrap"], dirichlet_alpha=settings["dirichlet_alpha"],
-                                                             q_target=settings["q_target"], generator=gb)
-                  if bayesian else basic_fr.make_knn_fr_energy_fn(run["index"], settings["k_neighbors"], beta_t,
-                                                                  q_target=settings["q_target"]))
+        if bayesian is True:
+            def energy(y):
+                with torch.no_grad():
+                    neighbors, sq_d, nn_idx = basic_fr.ann_query(run["index"], y, settings["k_neighbors"], return_idx=True)
+                return bayesian_fr.knn_prior_fr_energy(y, neighbors, nn_idx, weights, beta_t(),
+                                                       beta_soft=basic_fr.beta_soft_for(sq_d, settings["q_target"]))[0]
+        elif bayesian == "bootstrap":
+            energy = bayesian_fr.make_knn_bayesian_fr_energy_fn(run["index"], settings["k_neighbors"], beta_t,
+                                                                B=settings["B_bootstrap"], dirichlet_alpha=settings["dirichlet_alpha"],
+                                                                q_target=settings["q_target"], generator=gb)
+        else:
+            energy = basic_fr.make_knn_fr_energy_fn(run["index"], settings["k_neighbors"], beta_t, q_target=settings["q_target"])
         return driver.make_autograd_guidance_fn(denoise, energy, target_range=None)
     return _guided(run, seed, n, eta, guidance_fn_for, settings)
 
@@ -170,6 +194,30 @@ def amg(run, seed, n, c3, window=1.0):
         eps = eps.detach() + shift
         noise = torch.randn(n, 2, generator=g, device=run["device"]) if k else torch.zeros_like(z)
         z = (z - (-0.5 * b * z + b * eps / (1 - a)[:, None].sqrt()) * run["dt"] + b.sqrt() * noise * run["dt"] ** 0.5).detach()
+    return z.cpu()
+
+
+
+def spell(run, seed, n, radius, lam=spell_baseline.LAMBDA, k=5, intra_batch=False):
+    """SPELL (Kirchhof et al., ICML 2025): at each step push the denoiser prediction out of radius-`radius` balls
+    around its k nearest training atoms, then take the ordinary reverse step toward the corrected prediction.
+
+    The protected set is the per-step k-NN of x0_hat rather than the paper's fixed set with a coarse Faiss probe,
+    so it uses exactly the neighbours our guidance uses. There is no window: the ReLU gates itself.
+    radius = 0 reproduces `unguided` exactly (the x0 <-> eps round trip is lossless).
+    """
+    g = _generator(run, seed)
+    z = torch.randn(n, 2, generator=g, device=run["device"])
+    with torch.no_grad():
+        for step in reversed(range(run["n_steps"])):
+            t = _t(run, step, n)
+            a = run["alpha_bar"](t)[:, None]
+            b = run["beta"](t)[:, None]
+            x0 = (z - (1 - a).sqrt() * run["net"](z, t)) / a.sqrt()
+            refs, _ = basic_fr.ann_query(run["index"], x0, k)
+            eps = (z - a.sqrt() * spell_baseline.correct(x0, refs, radius, lam, intra_batch)) / (1 - a).sqrt()
+            noise = torch.randn(n, 2, generator=g, device=run["device"]) if step else torch.zeros_like(z)
+            z = z - (-0.5 * b * z + b * eps / (1 - a).sqrt()) * run["dt"] + b.sqrt() * noise * run["dt"] ** 0.5
     return z.cpu()
 
 

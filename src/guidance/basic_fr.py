@@ -12,8 +12,9 @@ def build_flat_index(Y_flat):
     return Y_flat.detach()
 
 
-def ann_query(index, y, k, chunk_size=20_000):
-    """Exact chunked brute-force k-NN of y [B, D]. Returns (neighbors [B, k, D], sq_dists [B, k])."""
+def ann_query(index, y, k, chunk_size=20_000, return_idx=False):
+    """Exact chunked brute-force k-NN of y [B, D]. Returns (neighbors [B, k, D], sq_dists [B, k]), plus the atom
+    indices [B, k] if return_idx."""
     B = y.shape[0]
     device = y.device
     best_d = torch.full((B, k), float("inf"), device=device)
@@ -26,6 +27,8 @@ def ann_query(index, y, k, chunk_size=20_000):
         cat_i = torch.cat([best_i, chunk_idx], dim=1)
         best_d, top_idx = torch.topk(cat_d, min(k, cat_d.shape[1]), dim=1, largest=False)
         best_i = torch.gather(cat_i, 1, top_idx)
+    if return_idx:
+        return index[best_i], best_d, best_i
     return index[best_i], best_d
 
 

@@ -228,14 +228,20 @@ def guidance_correction_lambda(grad, lam, step_scale, step_idx):
     return lam * scale * grad
 
 
+def renormalize(z_guided, z_plain, eps=1e-12):
+    """Rescale each row of z_guided to the norm of the plain (unguided) next state z_plain."""
+    return z_guided * (z_plain.norm(dim=-1, keepdim=True) / z_guided.norm(dim=-1, keepdim=True).clamp(min=eps))
+
+
 def guided_reverse_loop(z_init, n_steps, base_step_fn, guidance_fn,
                          progress_lo, progress_hi, ell, trust_region,
                          measure_fn=None, measure_steps=None, hist_out=None,
-                         lam=None, step_scale=None):
+                         lam=None, step_scale=None, renorm=False):
     """Reverse loop: base_step_fn(z_t, step_idx) -> z_{t-1}, plus guidance_fn(z_t) -> (grad, I, in_range) in the window.
 
     trust_region: eta (scalar or callable) for guidance_correction; ignored when lam is given
     (then guidance_correction_lambda with step_scale is used).
+    renorm: after each guided push, rescale z_{t-1} to the norm of the plain step's z_{t-1} (as the SD experiments).
     measure_fn(z_t, step_idx) -> I [B]: recorded into hist_out[step_idx] at measure_steps, independent of the window.
     Returns (z_0, I_log: list of (step_idx, mean I, n_active)).
     """
@@ -249,10 +255,13 @@ def guided_reverse_loop(z_init, n_steps, base_step_fn, guidance_fn,
         if guidance_window(step_idx, n_steps, progress_lo, progress_hi, ell):
             grad, I, in_range = guidance_fn(z)
             if torch.any(in_range):
+                z_plain = z_next
                 if lam is not None:
                     z_next = z_next + guidance_correction_lambda(grad, lam, step_scale, step_idx)
                 else:
                     z_next = z_next + guidance_correction(grad, z, z_next, trust_region, step_idx)
+                if renorm:
+                    z_next = renormalize(z_next, z_plain)
             I_log.append((step_idx, I.mean().item(), int(in_range.sum().item())))
         z = z_next
     return z, I_log
