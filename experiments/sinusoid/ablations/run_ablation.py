@@ -30,7 +30,7 @@ import torch
 
 from train import EXP, N_VALUES, W_VALUES, SEEDS, checkpoint_dir
 
-sys.path.insert(0, str(EXP.parents[1] / "src"))
+sys.path.insert(0, str(EXP.parents[2] / "src"))
 from models import sinusoid as S, sinusoid_ablation as A  # noqa: E402
 
 SAMPLING_SEED = 20260930   # initial and sampler noise; Dirichlet draws and random directions use fixed offsets of it

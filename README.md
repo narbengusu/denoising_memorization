@@ -20,10 +20,9 @@ pip install -r requirements.txt
 
 Run each experiment's steps in order. Experiments are independent of each other.
 
-- [`sinusoid`](experiments/sinusoid/README.md)
+- [`sinusoid`](experiments/sinusoid/README.md), with its [ablations](experiments/sinusoid/ablations/README.md)
 - [`cifar10_openai`](experiments/cifar10_openai/README.md)
 - [`celeba_hq`](experiments/celeba_hq/README.md)
-- [`ablation_sinusoid`](experiments/ablation_sinusoid/README.md): FR ablations over many sinusoid training sets
 - [`fidelity_summary`](experiments/fidelity_summary/README.md): 2000-seed memorization (SSCD) and fidelity (FID, Vendi) for CIFAR-10 and CelebA-HQ
 
 The supplementary figures are produced by `python supplementary_figures/finite_sample_resolution.py` and `python supplementary_figures/fisher_rao_field.py`.

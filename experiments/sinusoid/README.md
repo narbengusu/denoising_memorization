@@ -14,3 +14,5 @@
 - Paper v1 (legacy, `sinusoid.PAPER_V1_SETTINGS`): k = 5, $q^* = 0.9$, no renorm, Bayesian FR = per-step bootstrap ($\alpha_D = 1$, B = 256).
 - Broken Memories: the "paper" setting keeps the published k = 10 steps (of 200 here).
 - Operating point: the setting whose memorized fraction is closest to 0.2, ties broken by fidelity.
+
+Ablations over many training sets (N, w, 10 seeds): [`ablations/`](ablations/README.md).

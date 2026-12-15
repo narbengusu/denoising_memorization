@@ -1,4 +1,4 @@
-# Sinusoid ablation
+# Sinusoid ablations
 
 FR ablations (projection, k, q*, window) and the AMG / Broken Memories baselines over many sinusoid models:
 N ∈ {20, 50} atoms, frequency w ∈ {2, 4, 8}, 10 training sets each. Model and sampler: `src/models/sinusoid_ablation.py`.

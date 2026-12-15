@@ -31,7 +31,7 @@ import torch
 from run_ablation import N_SAMPLES, RESULTS, SAMPLING_SEED, result_dir
 from train import EXP, N_VALUES, SEEDS, W_VALUES, checkpoint_dir
 
-sys.path.insert(0, str(EXP.parents[1] / "src"))
+sys.path.insert(0, str(EXP.parents[2] / "src"))
 from models import sinusoid as S, sinusoid_ablation as A  # noqa: E402
 
 # AMG: c3 has no published value for this model; below this range it does nothing, above it samples leave the curve.

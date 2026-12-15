@@ -19,7 +19,7 @@ from pathlib import Path
 import torch
 
 EXP = Path(__file__).resolve().parent
-sys.path.insert(0, str(EXP.parents[1] / "src"))
+sys.path.insert(0, str(EXP.parents[2] / "src"))
 from models import sinusoid as S  # noqa: E402
 
 N_VALUES = [10, 20, 50]
