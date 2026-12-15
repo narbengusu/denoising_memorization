@@ -25,5 +25,4 @@ done; done
 DINOv2 on MPS). `score` never overwrites a CSV (`--out-dir` to write elsewhere).
 
 Outputs in `{celeba_hq,cifar10_openai}/fidelity/results/`: `fid_sscdfree_n500.csv`, `fid_dinov2_sscdfree_n500.csv`,
-`vendi_n2000.csv`, `vendi_dinov2_n2000.csv`. Plots: `../renorm_dirichlet/sscd_distributions.py --drop-old`,
-`../renorm_dirichlet/sscd_nn_grid.py`.
+`vendi_n2000.csv`, `vendi_dinov2_n2000.csv`.
