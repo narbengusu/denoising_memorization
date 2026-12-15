@@ -3,7 +3,7 @@
 ```
 src/
   guidance/               FR, Bayesian FR, Random perturbations, guided reverse loop
-  baselines/              AMG, Broken Memories
+  baselines/              AMG, Broken Memories, SPELL
   models/                 per-model loading, samplers and metrics
   data/                   CIFAR-10 and CelebA-HQ loaders
   plotting/wsstyle.py     paper style: fonts, sizes, method names and colours
@@ -23,6 +23,8 @@ Run each experiment's steps in order. Experiments are independent of each other.
 - [`sinusoid`](experiments/sinusoid/README.md)
 - [`cifar10_openai`](experiments/cifar10_openai/README.md)
 - [`celeba_hq`](experiments/celeba_hq/README.md)
+- [`ablation_sinusoid`](experiments/ablation_sinusoid/README.md): FR ablations over many sinusoid training sets
+- [`fidelity_summary`](experiments/fidelity_summary/README.md): 2000-seed memorization (SSCD) and fidelity (FID, Vendi) for CIFAR-10 and CelebA-HQ
 
 The supplementary figures are produced by `python supplementary_figures/finite_sample_resolution.py` and `python supplementary_figures/fisher_rao_field.py`.
 
@@ -35,9 +37,8 @@ Weights (`checkpoints/`, `pretrained/`), run caches (`cache/`) and CSVs (`result
 | `all_figures/` | Made by |
 |---|---|
 | `sinusoid_pareto_N20.pdf`, `sinusoid_final_positions_N20.pdf` | `experiments/sinusoid/02_benchmark.ipynb` |
-| `supp_bayesian_convergence.pdf` | `experiments/sinusoid/03_bayesian_convergence.ipynb` |
 | `cifar10_openai_{memorized,non_memorized}.pdf` | `experiments/cifar10_openai/01_benchmark.ipynb` |
 | `celeba_hq_{memorized,non_memorized}.pdf` | `experiments/celeba_hq/06_benchmark.ipynb` |
-| `supp_guidance_window.pdf` | `experiments/celeba_hq/05_guidance_window.py` |
+| `supp_guidance_window.pdf` | `experiments/celeba_hq/05_guidance_window.ipynb` |
 | `supp_finite_sample_resolution.pdf` | `supplementary_figures/finite_sample_resolution.py` |
 | `supp_fisher_rao_field.pdf` | `supplementary_figures/fisher_rao_field.py` |
