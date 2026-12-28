@@ -22,6 +22,7 @@ from torchvision import transforms
 MODEL_URL = "https://dl.fbaipublicfiles.com/sscd-copy-detection/sscd_disc_mixup.torchscript.pt"
 MODEL_PATH = Path.home() / ".cache/torch/sscd/sscd_disc_mixup.torchscript.pt"
 SEED0 = 10_000
+N_REAL = 2000   # real row size; fixed so the copy threshold and the FID reference do not change with --n
 TRANSFORM = transforms.Compose([
     transforms.Resize(288, interpolation=transforms.InterpolationMode.BICUBIC),
     transforms.ToTensor(),
@@ -91,27 +92,35 @@ def score(query, train, chunk=4096):
 
 
 def main(exp, references, description):
-    """Score the real row and every complete run in exp/samples/; write exp/results/sscd_n{n}.csv.
+    """Score the real row (n_real held-out images) and every complete run in exp/samples/ (n seeds); write
+    exp/results/sscd_n{n}.csv.
 
     references(n_real) -> (training items, real held-out items). Descriptors are cached in
     exp/cache/sscd_descriptors.pt. CSV columns: run, seed (or real-image index), sim, nn_idx."""
     p = argparse.ArgumentParser(description=description)
-    p.add_argument("--n", type=int, default=2000, help="seeds per run (and real images)")
+    p.add_argument("--n", type=int, default=2000, help="seeds per run")
+    p.add_argument("--n-real", type=int, default=N_REAL,
+                   help=f"real held-out images in the real row (default {N_REAL}, independent of --n: the FID reference "
+                        "is the held-out set minus this row)")
     p.add_argument("--batch", type=int, default=64)
-    p.add_argument("--device", default=os.environ.get("DEVICE") or ("mps" if torch.backends.mps.is_available() else "cpu"))
+    p.add_argument("--device", default=os.environ.get("DEVICE") or ("cuda" if torch.cuda.is_available() else
+                                                                     "mps" if torch.backends.mps.is_available() else "cpu"))
     p.add_argument("--out-dir", type=Path, default=None, help="default: results/ next to this script")
+    p.add_argument("--runs", nargs="+", default=None, help="runs to score (default: every complete run in samples/)")
     args = p.parse_args()
     model = load_model(args.device)
     seeds = list(range(SEED0, SEED0 + args.n))
     store_path = exp / "cache/sscd_descriptors.pt"
     store = torch.load(store_path) if store_path.exists() else {}
-    train_items, real_items = references(args.n)
+    train_items, real_items = references(args.n_real)
     train = cached(store, store_path, f"train_{len(train_items)}", model, train_items, args.device, args.batch)
-    sim, nn = score(cached(store, store_path, f"real_{args.n}", model, real_items, args.device, args.batch), train)
+    sim, nn = score(cached(store, store_path, f"real_{args.n_real}", model, real_items, args.device, args.batch), train)
     rows = [pd.DataFrame({"run": "real", "seed": range(len(sim)), "sim": sim, "nn_idx": nn})]
-    for run in sorted(d.name for d in (exp / "samples").iterdir() if d.is_dir()):
+    for run in args.runs or sorted(d.name for d in (exp / "samples").iterdir() if d.is_dir()):
         paths = [exp / "samples" / run / f"{s:06d}.png" for s in seeds]
         if not all(q.exists() for q in paths):
+            if args.runs:
+                raise SystemExit(f"{run}: samples incomplete")
             print(f"  {run}: skipped, incomplete", flush=True)
             continue
         q = cached(store, store_path, f"{run}_seeds{seeds[0]}-{seeds[-1]}", model, paths, args.device, args.batch)
@@ -124,6 +133,6 @@ def main(exp, references, description):
     df.to_csv(out, index=False)
     threshold = df[df.run.eq("real")].sim.quantile(0.99)
     summary = df.groupby("run", sort=False).sim.agg(median="median", copies_pct=lambda s: 100 * (s > threshold).mean())
-    print(f"copy threshold (0.99 quantile of real): {threshold:.3f}")
+    print(f"copy threshold (0.99 quantile of {args.n_real} real images): {threshold:.3f}")
     print(summary.round(3).to_string())
     print(f"-> {out}", flush=True)

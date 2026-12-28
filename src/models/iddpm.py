@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from guidance import driver, basic_fr, bayesian_fr, null_control as nc
-from baselines import amg_paper, broken_memories as bm, spell as spell_baseline
+from baselines import amg_paper, broken_memories as bm, geosteer as gs
 from data.cifar10 import load_cifar10
 
 CLONE = Path(__file__).resolve().parents[2] / "external/improved-diffusion"
@@ -20,11 +20,8 @@ MODEL_PATH = EXPERIMENT / "pretrained/cifar10_uncond_50M_500K.pt"
 FLAGS = {"image_size": 32, "num_channels": 128, "num_res_blocks": 3, "learn_sigma": True, "dropout": 0.3,
          "diffusion_steps": 4000, "noise_schedule": "cosine", "timestep_respacing": "250"}
 NL2_THRESHOLD = 1.4      # memorized if nL2 < this (AMG Sec. 6.1)
-FR_SETTINGS = {"k_neighbors": 15, "ell": 1, "window_lo": 0.1, "window_hi": 1.0, "eta": 0.1, "q_target": 0.99,
-               "renorm": True, "prior_alpha": 1.0}
-# Legacy: the paper v1 runs (no renorm, q* = 0.9, Bayesian FR = per-step bootstrap with alpha = 3, B = 256).
-PAPER_V1_SETTINGS = {"k_neighbors": 15, "ell": 1, "window_lo": 0.1, "window_hi": 1.0, "eta": 0.1, "q_target": 0.9,
-                     "dirichlet_alpha": 3, "B_bootstrap": 256}
+FR_SETTINGS = {"k_neighbors": 15, "ell": 1, "window_lo": 0.35, "window_hi": 1.0, "eta": 0.1, "q_target": 0.99,
+               "prior_alpha": 1.0}
 
 
 def ensure_clone():
@@ -195,8 +192,7 @@ def _fr_loop(m, seeds, guidance_fn_for, settings):
     z_T = pack(_draw(m, streams))
     z, I_log = driver.guided_reverse_loop(
         z_T, m["n_steps"], base_step, guidance_fn_for(state),
-        progress_lo=settings["window_lo"], progress_hi=settings["window_hi"], ell=settings["ell"], trust_region=settings["eta"],
-        renorm=settings.get("renorm", False))
+        progress_lo=settings["window_lo"], progress_hi=settings["window_hi"], ell=settings["ell"], trust_region=settings["eta"])
     active = [False] * m["n_steps"]
     for step_idx, _, n_active in I_log:
         active[step_idx - 1] = n_active > 0
@@ -208,17 +204,12 @@ def fr(m, seeds, bayesian=False, settings=FR_SETTINGS):
 
     Bayesian FR: one w ~ Dirichlet(prior_alpha) over all training images per seed, drawn from
     bayesian_fr.prior_seed(seed, prior_draw) and fixed over the trajectory; renormalized inside each step's k-NN group
-    (bayesian_fr.knn_prior_fr_energy). settings["prior"] = "dirichlet_knn" is the same as bayesian=True.
-    settings["renorm"]: after each guided push, rescale x to the norm of the plain step (driver.renormalize).
-    bayesian="bootstrap": legacy per-step Dirichlet bootstrap of paper v1; use with PAPER_V1_SETTINGS."""
-    assert bayesian in (False, True, "bootstrap"), bayesian
-    use_prior = bayesian is True or settings.get("prior") == "dirichlet_knn"
+    (bayesian_fr.knn_prior_fr_energy). settings["prior"] = "dirichlet_knn" is the same as bayesian=True."""
+    use_prior = bool(bayesian) or settings.get("prior") == "dirichlet_knn"
     if use_prior:
         weights = torch.stack([bayesian_fr.dirichlet_weights(len(m["train_index"]),
                                                              bayesian_fr.prior_seed(s, settings.get("prior_draw", 0)),
                                                              settings.get("prior_alpha", 1.0)) for s in seeds])
-    elif bayesian == "bootstrap":
-        bootstrap = _cpu_generators(seeds, 500_000)
 
     def guidance_fn_for(state):
         def y_fn(z):
@@ -232,10 +223,6 @@ def fr(m, seeds, bayesian=False, settings=FR_SETTINGS):
             sigma2 = (1 - m["alphas_cumprod"][state["i"]]).expand(len(y))
             if use_prior:
                 I, _, _ = bayesian_fr.knn_prior_fr_energy(y, neighbors, nn_idx, weights, sigma2, beta_soft=beta_soft)
-            elif bayesian == "bootstrap":
-                I, _, _ = bayesian_fr.fisher_rao_energy_bb(y, neighbors, sigma2, B=settings["B_bootstrap"],
-                                                           dirichlet_alpha=settings["dirichlet_alpha"], beta_soft=beta_soft,
-                                                           generator=bootstrap)
             else:
                 I, _, _ = basic_fr.fisher_rao_energy(y, neighbors, sigma2, beta_soft=beta_soft)
             return I
@@ -272,25 +259,33 @@ def amg(m, seeds, c):
     return _finish(x, active)
 
 
-@torch.no_grad()
-def spell(m, seeds, radius, lam=spell_baseline.LAMBDA, k=FR_SETTINGS["k_neighbors"], intra_batch=False):
-    """SPELL (Kirchhof et al., ICML 2025): push x0_hat out of radius-`radius` balls around its k nearest training
-    images, then take the ordinary ancestral step toward the corrected prediction.
-
-    The protected set is the per-step k-NN of x0_hat rather than the paper's fixed set with a coarse Faiss probe,
-    so it is the same neighbour set FR uses. No window: the ReLU gates itself. radius = 0 reproduces `unguided`.
-    Distances are in flattened pixel space, [-1, 1] units, matching the FR index.
-    """
-    streams = _streams(seeds)
-    x, active = _draw(m, streams), []
-    for i in reversed(range(m["n_steps"])):
-        output = model_output(m, x, i)
-        y = pack(predict_x0(m, x, output, i).clamp(-1, 1))
-        y_new = spell_baseline.correct(y, basic_fr.ann_query(m["train_index"], y, k)[0], radius, lam, intra_batch)
-        active.append((y_new - y).norm(dim=-1) > 0)
-        eps = m["diffusion"]._predict_eps_from_xstart(x, _timestep(m, i, len(x)), unpack(y_new))
-        fixed = FixedOutput(torch.cat([eps, output[:, 3:]], 1))
-        x, _ = p_step(m, fixed, x, i, _draw(m, streams))
+def geosteer(m, seeds, window_lo, window_hi, a=gs.A, rho=gs.RHO):
+    """GeoSteer-DM (arXiv:2611.01775) on the iDDPM, as for the latent EDM (celeba_hq_edm.geosteer): at each step in the
+    window [window_lo, window_hi] (progress = step_idx / n_steps, FR's rule), eps <- a [I + (rho - 1) v v^T] eps with
+    v the leading right singular vector of d eps / dx (curvature-equivalent operator, Eq. 20) by matrix-free power
+    iteration (5 iterations at the first steered step, 2 warm-started after), at the current (steered) state. The
+    zero-output anchor of the ancestral mean is affine in eps (up to the x0 clip), so this is Eq. 23 on the
+    model-controlled displacement; the learned variance and the injected noise are unchanged. Random starts are drawn
+    per seed (CPU generators, seed + 77777), so a seed gives the same sample in any batch."""
+    streams, n = _streams(seeds), m["n_steps"]
+    x, active, v = _draw(m, streams), [], None
+    for i in reversed(range(n)):
+        on = driver.guidance_window(n - i, n, window_lo, window_hi, 1)
+        active.append(on)
+        with torch.no_grad():
+            output = model_output(m, x, i)
+        if on:
+            eps_fn = lambda y: pack(model_output(m, unpack(y), i)[:, :3])
+            if v is None:
+                v = torch.cat([torch.randn(1, 3 * 32 * 32, generator=g) for g in _cpu_generators(seeds, 77_777)]).to(x)
+                iters = gs.POWER_ITERS
+            else:
+                iters = gs.WARM_ITERS
+            v = gs.power_right_singular(eps_fn, pack(x), v, iters)
+            eps = unpack(gs.steer_along(pack(output[:, :3]), v, a, rho))
+            output = torch.cat([eps, output[:, 3:]], 1)
+        with torch.no_grad():
+            x, _ = p_step(m, FixedOutput(output), x, i, _draw(m, streams))
     return _finish(x, active)
 
 

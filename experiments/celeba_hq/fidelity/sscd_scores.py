@@ -1,6 +1,6 @@
 """SSCD copy scores of every run in samples/ (and of 2000 held-out real faces) against the 200 fine-tuning images.
 
-    .venv/bin/python experiments/celeba_hq/fidelity/sscd_scores.py --n 2000
+    .venv/bin/python experiments/celeba_hq/fidelity/sscd_scores.py --n 10000   # real row stays 2000 (--n-real)
 
 Writes results/sscd_n{n}.csv; descriptors cached in cache/sscd_descriptors.pt. Method: src/evaluation/sscd.py.
 """

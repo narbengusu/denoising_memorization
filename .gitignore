@@ -5,9 +5,11 @@ __pycache__/
 .DS_Store
 /data/
 CLAUDE.md
+AGENTS.md
 MISSING_FROM_CLUSTER.md
 
 # archive of exploratory and superseded work, not maintained
+archive/
 preliminary/
 
 # model weights and downloads (any depth: experiments/*/checkpoints, experiments/*/pretrained)
@@ -23,14 +25,12 @@ results/
 notes/
 paper/
 
-# Stable Diffusion figures: not tracked for now
-all_figures/sd_*.pdf
-
 # OpenAI's improved-diffusion, cloned unmodified by src/models/iddpm.py
 external/
 
-# cluster job scripts -- contain personal info (usernames, paths, etc.)
+# cluster job scripts and notes -- contain personal cluster info (usernames, paths, etc.)
+cluster/
 *.sh
 
-# figures are written only to all_figures/ (PDF, tracked)
+# figures are written only to figures/ (PDF, tracked)
 *.png

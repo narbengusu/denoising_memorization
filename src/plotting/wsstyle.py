@@ -174,11 +174,11 @@ def match_limits(axes, xlim=None, ylim=None, pad=0.06):
     return xlim, ylim
 
 
-ALL_FIGURES = __import__("pathlib").Path(__file__).resolve().parents[2] / "all_figures"
+ALL_FIGURES = __import__("pathlib").Path(__file__).resolve().parents[2] / "figures"
 
 
 def save(fig, name, out_dir=None, formats=("pdf",)):
-    """Write the figure to all_figures/ (uploaded to Overleaf); returns the paths written, relative to the repo root."""
+    """Write the figure to figures/ (uploaded to Overleaf); returns the paths written, relative to the repo root."""
     import os
     if out_dir is None:
         out_dir = ALL_FIGURES
@@ -267,7 +267,7 @@ METHOD_LABELS = {
     "random":   "Random perturbations",
     "amg":      "AMG",
     "bm":       "Broken Memories",
-    "spell":    "SPELL",
+    "geosteer": "GeoSteer",
 }
 METHOD_COLORS = {
     "unguided": OKABE_ITO["black"],
@@ -276,7 +276,7 @@ METHOD_COLORS = {
     "random":   OKABE_ITO["skyblue"],
     "amg":      OKABE_ITO["orange"],
     "bm":       OKABE_ITO["purple"],
-    "spell":    OKABE_ITO["vermilion"],
+    "geosteer": OKABE_ITO["vermilion"],
 }
 
 

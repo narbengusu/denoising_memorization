@@ -1,0 +1,11 @@
+Same copy draw (unguided SSCD >= 0.5) for every method; hand-picked from the sheets (PAPER_DRAW), else the first copy draw where the FR ladder escapes.
+amg_van_gogh: copy seed 0, noise 0
+wb_vg_skull: copy seed 1, noise 5  (hand-picked)
+wb_morris_tulips: copy seed 1, noise 0
+amg_captain_marvel: copy seed 1, noise 9  (hand-picked)
+wb_eiffel_red: copy seed 0, noise 0
+wb_fall_forest: copy seed 0, noise 0
+mv19: copy seed 1, noise 0
+wb_blue_fractal: copy seed 0, noise 7  (hand-picked)
+wb_daft_punk: copy seed 1, noise 0
+wb_musicians_games: copy seed 1, noise 9  (hand-picked)

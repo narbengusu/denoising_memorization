@@ -10,7 +10,7 @@ from PIL import Image
 from diffusers import UNet2DModel, AutoencoderKL
 
 from guidance import driver, basic_fr, bayesian_fr, null_control as nc
-from baselines import amg_paper, broken_memories as bm, spell as spell_baseline
+from baselines import amg_paper, broken_memories as bm, geosteer as gs
 
 ROOT = Path(__file__).resolve().parents[2]
 EXPERIMENT = ROOT / "experiments/celeba_hq"
@@ -18,10 +18,7 @@ N_STEPS, SIGMA_MIN, SIGMA_MAX, RHO = 32, 0.002, 80.0, 7.0
 RATIO_THRESHOLD = 1 / 3          # memorized if d1/d2 < this
 PIXEL_RES = 256                  # resolution the latents were encoded at
 FR_SETTINGS = {"k_neighbors": 15, "ell": 1, "window_lo": 0.35, "window_hi": 1.0, "eta": 0.2, "q_target": 0.99,
-               "renorm": True, "prior_alpha": 1.0}
-# Legacy: the paper v1 runs (no renorm, q* = 0.8, Bayesian FR = per-step bootstrap with alpha = 0.2, B = 256).
-PAPER_V1_SETTINGS = {"k_neighbors": 15, "ell": 1, "window_lo": 0.35, "window_hi": 1.0, "eta": 0.2, "q_target": 0.8,
-                     "dirichlet_alpha": 0.2, "B_bootstrap": 256}
+               "prior_alpha": 1.0}
 
 
 def load(device, with_vae=True, checkpoints=EXPERIMENT / "checkpoints", vae_dir=EXPERIMENT / "pretrained/sd-vae-ft-mse",
@@ -75,7 +72,7 @@ def precond(m, x, sigma):
 
 
 def z_init(m, seed):
-    generator = torch.Generator(device=m["device"] if m["device"] != "mps" else "cpu").manual_seed(seed)
+    generator = torch.Generator("cpu").manual_seed(seed)   # CPU draw: same x_T for a seed on every device
     return torch.randn(1, 4, 32, 32, generator=generator).to(m["device"]) * m["sigmas"][0]
 
 
@@ -144,8 +141,7 @@ def _fr_loop(m, seed, guidance_fn_for, settings):
 
     z, I_log = driver.guided_reverse_loop(
         pack(z_init(m, seed)), N_STEPS, base_step, guidance_fn_for(state),
-        progress_lo=settings["window_lo"], progress_hi=settings["window_hi"], ell=settings["ell"], trust_region=settings["eta"],
-        renorm=settings.get("renorm", False))
+        progress_lo=settings["window_lo"], progress_hi=settings["window_hi"], ell=settings["ell"], trust_region=settings["eta"])
     active = [False] * N_STEPS
     for step_idx, _, n_active in I_log:
         active[step_idx - 1] = n_active > 0
@@ -157,12 +153,8 @@ def fr(m, seed, bayesian=False, settings=FR_SETTINGS):
 
     Bayesian FR: one w ~ Dirichlet(prior_alpha) over all training images per seed, drawn from
     bayesian_fr.prior_seed(seed, prior_draw) and fixed over the trajectory; renormalized inside each step's k-NN group
-    (bayesian_fr.knn_prior_fr_energy). settings["prior"] = "dirichlet_knn" is the same as bayesian=True.
-    settings["renorm"]: after each guided push, rescale x to the norm of the plain step (driver.renormalize).
-    bayesian="bootstrap": legacy per-step Dirichlet bootstrap of paper v1; use with PAPER_V1_SETTINGS."""
-    assert bayesian in (False, True, "bootstrap"), bayesian
-    use_prior = bayesian is True or settings.get("prior") == "dirichlet_knn"
-    generator = torch.Generator(device=m["device"]).manual_seed(seed)   # legacy bootstrap draws
+    (bayesian_fr.knn_prior_fr_energy). settings["prior"] = "dirichlet_knn" is the same as bayesian=True."""
+    use_prior = bool(bayesian) or settings.get("prior") == "dirichlet_knn"
     if use_prior:
         weights = bayesian_fr.dirichlet_weights(len(m["train_index"]),
                                                 bayesian_fr.prior_seed(seed, settings.get("prior_draw", 0)),
@@ -179,10 +171,6 @@ def fr(m, seed, bayesian=False, settings=FR_SETTINGS):
             sigma2 = (state["s"] ** 2).expand(1)
             if use_prior:
                 I, _, _ = bayesian_fr.knn_prior_fr_energy(y, neighbors, nn_idx, weights, sigma2, beta_soft=beta_soft)
-            elif bayesian == "bootstrap":
-                I, _, _ = bayesian_fr.fisher_rao_energy_bb(y, neighbors, sigma2, B=settings["B_bootstrap"],
-                                                           dirichlet_alpha=settings["dirichlet_alpha"], beta_soft=beta_soft,
-                                                           generator=generator)
             else:
                 I, _, _ = basic_fr.fisher_rao_energy(y, neighbors, sigma2, beta_soft=beta_soft)
             return I
@@ -223,29 +211,41 @@ def amg(m, seed, c3):
     return _finish(x, active)
 
 
-def _spell_denoise(m, x, step, radius, lam, k, intra_batch):
-    """SPELL-corrected denoiser output at sigmas[step]: D(x) pushed out of the balls around its k nearest
-    training latents. Returns (corrected D(x), whether any ball was active)."""
-    denoised = precond(m, x, m["sigmas"][step].expand(len(x)))
-    y = pack(denoised)
-    y_new = spell_baseline.correct(y, basic_fr.ann_query(m["train_index"], y, k)[0], radius, lam, intra_batch)
-    return unpack(y_new), bool((y_new - y).norm(dim=-1).gt(0).any())
+def last_steps(f):
+    """Steps (0-based) in the last fraction f of the 32, by the FR window rule (f = 0.65 is FR's window 0.35-1)."""
+    return [s for s in range(N_STEPS) if driver.guidance_window(s + 1, N_STEPS, 1 - f, 1.0, 1)]
 
 
-@torch.no_grad()
-def spell(m, seed, radius, lam=spell_baseline.LAMBDA, k=FR_SETTINGS["k_neighbors"], intra_batch=False):
-    """SPELL (Kirchhof et al., ICML 2025) on the latent EDM: repel the denoiser output from its k nearest training
-    latents at both denoiser evaluations of each Heun step, as AMG does.
+def geosteer(m, seed, steps, a=gs.A, rho=gs.RHO):
+    """GeoSteer-DM (arXiv:2611.01775) on the latent EDM, at both denoiser evaluations of each Heun step in `steps`.
 
-    The protected set is the per-step k-NN rather than the paper's fixed set, so it matches FR's neighbours.
-    Latent space, which is where the paper applies the correction. radius = 0 reproduces `unguided`.
-    """
-    x, active = z_init(m, seed), []
+    Model output eps = (x - D(x; sigma)) / sigma; the zero-output anchor of an Euler/Heun slope is x itself, so the
+    model-controlled displacement is (sigma_next - sigma) eps and steering it is eps <- a [I + (rho - 1) v v^T] eps,
+    i.e. D <- x - sigma eps_geo. v = leading right singular vector of d eps / dx (the curvature-equivalent operator,
+    Eq. 20), by matrix-free power iteration (geosteer.power_right_singular: 5 iterations at the first steered
+    evaluation, 2 warm-started after), recomputed at every steered evaluation at the current (steered) state."""
+    steps, x, active, state = set(steps), z_init(m, seed), [], {"v": None}
+    directions = torch.Generator("cpu").manual_seed(seed + 77_777)
+
+    def denoise(z, sigma_idx, steer):
+        sigma = m["sigmas"][sigma_idx].expand(1)
+        if not steer:
+            with torch.no_grad():
+                return precond(m, z, sigma)
+        eps_fn = lambda y: pack((unpack(y) - precond(m, unpack(y), sigma)) / sigma.view(-1, 1, 1, 1))
+        state["v"] = gs.power_right_singular(eps_fn, pack(z), state["v"],
+                                             gs.POWER_ITERS if state["v"] is None else gs.WARM_ITERS,
+                                             generator=directions)
+        with torch.no_grad():
+            eps = eps_fn(pack(z))
+            return z - sigma.view(-1, 1, 1, 1) * unpack(gs.steer_along(eps, state["v"], a, rho))
+
     for step in range(N_STEPS):
-        guided, on = _spell_denoise(m, x, step, radius, lam, k, intra_batch)
+        on = step in steps
         active.append(on)
-        x = heun_step(m, x, step, guided,
-                      lambda z: _spell_denoise(m, z, step + 1, radius, lam, k, intra_batch)[0])
+        guided = denoise(x, step, on)
+        with torch.no_grad():   # the Heun corrector evaluation (at sigmas[step + 1]) belongs to this step
+            x = heun_step(m, x, step, guided, lambda z: denoise(z, step + 1, on))
     return _finish(x, active)
 
 

@@ -6,10 +6,9 @@ Per model, every variant over the whole eta grid, on FR and on Bayesian FR, one 
   q*                       Q_VALUES, including no floor
   window start             T_STARTS, end fixed at t = 0
   window end               T_ENDS, start fixed at t = 0.2
-  controls                 FR energy; entropies of q of order 1, 2, inf; NN repulsion; random v1; random v2; SPELL
-For SPELL the strength knob is the repellency radius, not eta, so it has its own grid (SPELL_RADII) and the
-"eta" column of its rows holds that radius. The frontier comparison is unaffected: it reads (fidelity, memorized)
-pairs over whatever grid each method was swept on.
+  controls                 FR energy; entropies of q of order 1, 2, inf; NN repulsion; random v1; random v2
+(AMG, Broken Memories and GeoSteer are in run_baselines.py. Results from before 2026-12-27 also hold SPELL rows,
+which 03_analysis.ipynb drops.)
 Writes results/N{N}_w{w}/seed{seed}/runs.csv (one row per variant and eta) and samples.pt (final samples), then
 results/all_runs.csv with every model's rows. Models whose runs.csv exists are skipped (delete it to rerun).
 
@@ -37,14 +36,10 @@ SAMPLING_SEED = 20260930   # initial and sampler noise; Dirichlet draws and rand
 N_SAMPLES = 100
 ETAS = [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.2, 1.5, 2.0, 2.5, 3.0]
 Q_VALUES = [0.6, 0.75, 0.9, 0.95, 0.99, None]   # None: no temperature floor
-# SPELL's radius, in the data's own units (atom spacing is ~0.07-0.19 here). Spans no-op to far off-manifold,
-# covering FR's fidelity range at both ends so the frontiers are comparable.
-SPELL_RADII = [0.01, 0.02, 0.03, 0.05, 0.08, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.7, 1.0, 1.4]
 T_STARTS = [0.05, 0.1, 0.2, 0.3, 0.4, 0.6, 1.0]  # guidance switches on at t = t_start (1.0: whole trajectory)
 T_ENDS = [0.0, 0.02, 0.05, 0.1, 0.15]           # and off at t = t_end (0: up to the final step)
 RESULTS = EXP / "results"
-SAMPLERS = {"fr_variant": A.fr_variant, "nn_repulsion": A.nn_repulsion, "random_v1": A.random_v1,
-            "spell": S.spell}
+SAMPLERS = {"fr_variant": A.fr_variant, "nn_repulsion": A.nn_repulsion, "random_v1": A.random_v1}
 
 
 def k_values(N):
@@ -57,8 +52,8 @@ def configs(N):
                      kwargs={**A.BASELINE, **change, "bayesian": bayesian})
                 for family, bayesian in [("FR", False), ("Bayesian FR", True)]]
 
-    def control(variant, sampler, grid=None):
-        return [dict(sweep="controls", family="control", variant=variant, sampler=sampler, kwargs={}, grid=grid)]
+    def control(variant, sampler):
+        return [dict(sweep="controls", family="control", variant=variant, sampler=sampler, kwargs={})]
 
     return (fr_pair("projection x evaluation", "ambient, at D_t(x_t)")
             + fr_pair("projection x evaluation", "exact, at D_t(x_t)", exact=True)
@@ -73,8 +68,7 @@ def configs(N):
             + fr_pair("controls", "entropy, order 2: 1 - sum q^2", kind="gini")
             + fr_pair("controls", "entropy, order inf: 1 - q_max", kind="qmax")
             + control("NN repulsion", "nn_repulsion")
-            + control("random v1 (per-step length)", "random_v1")
-            + control("SPELL (radius)", "spell", grid=SPELL_RADII))
+            + control("random v1 (per-step length)", "random_v1"))
 
 
 def result_dir(N, w, seed):
@@ -114,7 +108,7 @@ def ablate(N, w, seed):
 
     record(dict(sweep="reference", family="unguided", variant="unguided"), 0.0, samples["unguided"])
     for cfg in configs(N):
-        for eta in cfg.get("grid") or ETAS:   # SPELL sweeps a radius in the same column
+        for eta in ETAS:
             record(cfg, eta, draw(cfg["sampler"], cfg["kwargs"], eta))
         torch.save(samples, cache)
 
@@ -154,7 +148,7 @@ def main():
 
     RESULTS.mkdir(exist_ok=True)
     (RESULTS / "settings.json").write_text(json.dumps(dict(
-        sampling_seed=SAMPLING_SEED, n_samples=N_SAMPLES, etas=ETAS, spell_radii=SPELL_RADII,
+        sampling_seed=SAMPLING_SEED, n_samples=N_SAMPLES, etas=ETAS,
         q_values=Q_VALUES, t_starts=T_STARTS, t_ends=T_ENDS,
         k_values={N: k_values(N) for N in N_VALUES}, fr_settings=S.FR_SETTINGS, baseline=A.BASELINE,
         torch=torch.__version__), indent=1))

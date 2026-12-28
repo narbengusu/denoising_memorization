@@ -8,16 +8,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from guidance import driver, basic_fr, bayesian_fr, null_control as nc
-from baselines import amg_paper, broken_memories as bm, spell as spell_baseline
+from baselines import amg_paper, broken_memories as bm, geosteer as gs
 
 CHECKPOINTS = Path(__file__).resolve().parents[2] / "experiments/sinusoid/checkpoints"
 RATIO_THRESHOLD, MERGE_RADIUS = 1 / 3, 0.05
 AMPLITUDE, DEFAULT_W = 0.6, 2.0
-FR_SETTINGS = {"k_neighbors": 15, "q_target": 0.99, "window_lo": 0.8, "window_hi": 1.0, "ell": 1,
-               "renorm": True, "prior_alpha": 1.0}
-# Legacy: the paper v1 runs (k = 5, q* = 0.9, no renorm, Bayesian FR = per-step bootstrap with alpha = 1, B = 256).
-PAPER_V1_SETTINGS = {"k_neighbors": 5, "q_target": 0.9, "window_lo": 0.8, "window_hi": 1.0, "ell": 1,
-                     "B_bootstrap": 256, "dirichlet_alpha": 1.0}
+FR_SETTINGS = {"k_neighbors": 5, "q_target": 0.99, "window_lo": 0.8, "window_hi": 1.0, "ell": 1,
+               "prior_alpha": 1.0}
+
+# GeoSteer strength grid, the same on the benchmark and the ablation models. rho multiplies the displacement along the
+# leading singular direction: 1 = unguided, -1 = the paper's full reflection. Windows are (lo, hi) in fraction of
+# sampling done, as FR's; (0.6, 0.98) is the paper's DDIM window (transitions 60-98 of 100), the others end at the last step.
+GEOSTEER_RHOS = [0.75, 0.5, 0.25, 0, -0.25, -0.5, -1]
+GEOSTEER_WINDOWS = [(0.99, 1.0), (0.95, 1.0), (0.9, 1.0), (0.8, 1.0), (0.6, 0.98)]
 
 
 class ScoreNet(nn.Module):
@@ -132,8 +135,7 @@ def _guided(run, seed, n, eta, guidance_fn_for, settings):
 
     z = torch.randn(n, 2, generator=g, device=run["device"])
     return driver.guided_reverse_loop(z, run["n_steps"], base, guidance_fn_for(hold), progress_lo=settings["window_lo"],
-                                      progress_hi=settings["window_hi"], ell=settings["ell"], trust_region=eta,
-                                      renorm=settings.get("renorm", False))[0].cpu()
+                                      progress_hi=settings["window_hi"], ell=settings["ell"], trust_region=eta)[0].cpu()
 
 
 def prior_weights(run, seed, n, settings=FR_SETTINGS):
@@ -145,27 +147,20 @@ def prior_weights(run, seed, n, settings=FR_SETTINGS):
 
 def fr(run, seed, n, eta, bayesian=False, settings=FR_SETTINGS):
     """FR, or Bayesian FR with bayesian=True: per-sample Dirichlet prior (prior_weights), renormalized inside each
-    step's k-NN group (bayesian_fr.knn_prior_fr_energy). bayesian="bootstrap": legacy per-step bootstrap of paper v1;
-    use with PAPER_V1_SETTINGS."""
-    assert bayesian in (False, True, "bootstrap"), bayesian
-    gb = _generator(run, seed + 1_000_000 + run["N"])
-    weights = prior_weights(run, seed, n, settings) if bayesian is True else None
+    step's k-NN group (bayesian_fr.knn_prior_fr_energy)."""
+    weights = prior_weights(run, seed, n, settings) if bayesian else None
 
     def guidance_fn_for(hold):
         def denoise(z):
             a = run["alpha_bar"](hold["t"])
             return (z - (1 - a)[:, None].sqrt() * run["net"](z, hold["t"])) / a[:, None].sqrt()
         beta_t = lambda: (1 - run["alpha_bar"](hold["t"])).clamp_min(1e-4)
-        if bayesian is True:
+        if bayesian:
             def energy(y):
                 with torch.no_grad():
                     neighbors, sq_d, nn_idx = basic_fr.ann_query(run["index"], y, settings["k_neighbors"], return_idx=True)
                 return bayesian_fr.knn_prior_fr_energy(y, neighbors, nn_idx, weights, beta_t(),
                                                        beta_soft=basic_fr.beta_soft_for(sq_d, settings["q_target"]))[0]
-        elif bayesian == "bootstrap":
-            energy = bayesian_fr.make_knn_bayesian_fr_energy_fn(run["index"], settings["k_neighbors"], beta_t,
-                                                                B=settings["B_bootstrap"], dirichlet_alpha=settings["dirichlet_alpha"],
-                                                                q_target=settings["q_target"], generator=gb)
         else:
             energy = basic_fr.make_knn_fr_energy_fn(run["index"], settings["k_neighbors"], beta_t, q_target=settings["q_target"])
         return driver.make_autograd_guidance_fn(denoise, energy, target_range=None)
@@ -198,26 +193,41 @@ def amg(run, seed, n, c3, window=1.0):
 
 
 
-def spell(run, seed, n, radius, lam=spell_baseline.LAMBDA, k=5, intra_batch=False):
-    """SPELL (Kirchhof et al., ICML 2025): at each step push the denoiser prediction out of radius-`radius` balls
-    around its k nearest training atoms, then take the ordinary reverse step toward the corrected prediction.
+def window_steps(run, lo, hi):
+    """Denoising-order steps (0 = first reverse step) inside FR's guidance window [lo, hi]; step_idx = step + 1."""
+    return [s for s in range(run["n_steps"]) if driver.guidance_window(s + 1, run["n_steps"], lo, hi, FR_SETTINGS["ell"])]
 
-    The protected set is the per-step k-NN of x0_hat rather than the paper's fixed set with a coarse Faiss probe,
-    so it uses exactly the neighbours our guidance uses. There is no window: the ReLU gates itself.
-    radius = 0 reproduces `unguided` exactly (the x0 <-> eps round trip is lossless).
-    """
+
+def geosteer_grid():
+    """(method, sweep, rho, window) of every GeoSteer setting."""
+    return [(f"GeoSteer rho={rho:g} window={lo:g}-{hi:g}", f"rho, window={lo:g}-{hi:g}", rho, (lo, hi))
+            for lo, hi in GEOSTEER_WINDOWS for rho in GEOSTEER_RHOS]
+
+
+def geosteer(run, seed, n, steps=None, a=gs.A, rho=gs.RHO, K=gs.K, temperature=1.0):
+    """GeoSteer-DM (arXiv:2611.01775, Alg. 1): on the denoising-order steps in `steps` (0 = first reverse step,
+    t = T; n_steps - 1 = last), replace the Euler-Maruyama update by x_anchor + a [I + (rho - 1) P] (x_base - x_anchor).
+    x_anchor is the same update with zero model output (eps = 0) and the same injected noise, so the displacement is
+    the eps drift term -dt beta eps / sqrt(1 - abar); P projects on the K leading right singular vectors of
+    J = d eps / dx at the current (already steered) state. steps=None uses the FR window (FR_SETTINGS window_lo,
+    window_hi, ell via driver.guidance_window, whose step_idx is our step + 1). Noise is drawn exactly as in
+    `unguided`, so steps = () and the same seed/temperature reproduce it up to float rounding."""
+    if steps is None:
+        steps = window_steps(run, FR_SETTINGS["window_lo"], FR_SETTINGS["window_hi"])
+    steps = set(steps)
     g = _generator(run, seed)
     z = torch.randn(n, 2, generator=g, device=run["device"])
-    with torch.no_grad():
-        for step in reversed(range(run["n_steps"])):
-            t = _t(run, step, n)
-            a = run["alpha_bar"](t)[:, None]
-            b = run["beta"](t)[:, None]
-            x0 = (z - (1 - a).sqrt() * run["net"](z, t)) / a.sqrt()
-            refs, _ = basic_fr.ann_query(run["index"], x0, k)
-            eps = (z - a.sqrt() * spell_baseline.correct(x0, refs, radius, lam, intra_batch)) / (1 - a).sqrt()
-            noise = torch.randn(n, 2, generator=g, device=run["device"]) if step else torch.zeros_like(z)
-            z = z - (-0.5 * b * z + b * eps / (1 - a).sqrt()) * run["dt"] + b.sqrt() * noise * run["dt"] ** 0.5
+    for step, k in enumerate(reversed(range(run["n_steps"]))):
+        t = _t(run, k, n); a_bar = run["alpha_bar"](t)[:, None]; b = run["beta"](t)[:, None]
+        with torch.no_grad():
+            eps = run["net"](z, t)
+        noise = torch.randn(n, 2, generator=g, device=run["device"]) if k else torch.zeros_like(z)
+        anchor = z + 0.5 * b * z * run["dt"] + temperature * b.sqrt() * noise * run["dt"] ** 0.5
+        base = anchor - b * eps / (1 - a_bar).sqrt() * run["dt"]
+        if step in steps:
+            jac = gs.batch_jacobian(lambda y: run["net"](y, t), z)
+            base = gs.steer(base, anchor, jac, a, rho, K)
+        z = base.detach()
     return z.cpu()
 
 

@@ -1,17 +1,19 @@
-"""Run the AMG and Broken Memories baselines on every model trained by train.py, as run_ablation.py does for FR.
+"""Run the AMG, Broken Memories and GeoSteer baselines on every model trained by train.py, as run_ablation.py does for FR.
 
 Same models, sampling seed and sample count as run_ablation.py, so the frontiers are directly comparable:
   AMG (Chen, Liu and Xu 2024)       c3 over AMG_C3, whole trajectory; and c3 x window over AMG_WINDOWS
   Broken Memories (Huang et al.)    threshold scale, and band width gamma, each at both mitigation durations k
+  GeoSteer (arXiv:2611.01775)       rho x window over sinusoid.GEOSTEER_RHOS and GEOSTEER_WINDOWS, K = 1, a = 1
 Broken Memories is calibrated per model (512 unguided trajectories, cached as bm_stats.pt next to the results).
 
-The grids below are a reduced version of the N = 20 benchmark sweeps of experiments/sinusoid/02_benchmark.ipynb,
+The AMG and Broken Memories grids below are a reduced version of the N = 20 benchmark sweeps of experiments/sinusoid/02_benchmark.ipynb,
 thinned to the region that carried that benchmark's Pareto front (its operating points were AMG c3 = 5-10 with
 window 0.4 and Broken Memories scale = 0.01 with gamma 0.25-2); outside it AMG does nothing or diverges and
 Broken Memories is dominated. The full grids are in that notebook.
 
 Writes results/N{N}_w{w}/seed{seed}/baselines.csv (one row per setting) and baseline_samples.pt (final samples), then
-results/all_baselines.csv with every model's rows. Models whose baselines.csv exists are skipped (delete it to rerun).
+results/all_baselines.csv with every model's rows. Rows already in baselines.csv are kept as
+they are and only missing settings are run (delete the file to redo a model).
 No unguided reference row is written: 03_analysis.ipynb takes it from all_runs.csv (sweep = 'reference').
 
     python run_baselines.py                            # every model of the grid, in parallel
@@ -58,6 +60,8 @@ def configs():
     out += [(f"BM gamma, scale = {s:g}, k = {k}", "Broken Memories", f"gamma = {g:g}, scale = {s:g}, k = {k}", g,
              dict(threshold_scale=s, duration=k, gamma=g))
             for k in BM_DURATIONS for s, gammas in BM_GAMMAS.items() for g in gammas]
+    out += [(f"GeoSteer {sweep}", "GeoSteer", method.removeprefix("GeoSteer "), rho, dict(rho=rho, window=list(window)))
+            for method, sweep, rho, window in S.geosteer_grid()]
     return [dict(sweep=sweep, family=family, variant=variant, strength=strength, params=params)
             for sweep, family, variant, strength, params in out]
 
@@ -65,13 +69,18 @@ def configs():
 def sample(run, family, params, bm_stats):
     if family == "AMG":
         return S.amg(run, SAMPLING_SEED, N_SAMPLES, params["c3"], params["window"])
+    if family == "GeoSteer":
+        return S.geosteer(run, SAMPLING_SEED, N_SAMPLES, steps=S.window_steps(run, *params["window"]), rho=params["rho"])
     return S.broken_memories(run, bm_stats, SAMPLING_SEED, N_SAMPLES, params["threshold_scale"],
                              params["duration"], params["gamma"])
 
 
 def run_baselines(N, w, seed):
     out = result_dir(N, w, seed)
-    if (out / "baselines.csv").exists():
+    old = pd.read_csv(out / "baselines.csv") if (out / "baselines.csv").exists() else pd.DataFrame()
+    done = set(zip(old.family, old.variant)) if len(old) else set()
+    todo = [cfg for cfg in configs() if (cfg["family"], cfg["variant"]) not in done]
+    if not todo:
         return f"N={N} w={w:g} seed={seed}: exists"
     torch.set_num_threads(1)
     torch.manual_seed(SAMPLING_SEED)
@@ -93,7 +102,7 @@ def run_baselines(N, w, seed):
     x_ref = S.unguided(run, SAMPLING_SEED, N_SAMPLES)                          # pairing reference, as in run_ablation.py
 
     rows = []
-    for cfg in configs():
+    for cfg in todo:
         key = f"{cfg['family']} {sorted(cfg['params'].items())}"
         if key not in samples:
             t0 = time.perf_counter()
@@ -108,9 +117,9 @@ def run_baselines(N, w, seed):
                          calibration_seconds=calibration_seconds if cfg["family"] == "Broken Memories" else float("nan")))
 
     tmp = out / "baselines.csv.tmp"   # baselines.csv appears only once the model is complete
-    pd.DataFrame(rows).to_csv(tmp, index=False)
+    pd.concat([old, pd.DataFrame(rows)]).to_csv(tmp, index=False)
     tmp.rename(out / "baselines.csv")
-    return f"N={N} w={w:g} seed={seed}: {len(rows)} rows in {time.perf_counter() - start:.0f}s"
+    return f"N={N} w={w:g} seed={seed}: {len(rows)} new rows in {time.perf_counter() - start:.0f}s"
 
 
 def _run(job):
@@ -133,6 +142,7 @@ def main():
     (RESULTS / "baseline_settings.json").write_text(json.dumps(dict(
         sampling_seed=SAMPLING_SEED, n_samples=N_SAMPLES, amg_c3=AMG_C3, amg_windows=AMG_WINDOWS,
         bm_scales=BM_SCALES, bm_durations=BM_DURATIONS, bm_gammas=BM_GAMMAS, bm_gamma_default=BM_GAMMA_DEFAULT,
+        geosteer_rhos=S.GEOSTEER_RHOS, geosteer_windows=S.GEOSTEER_WINDOWS,
         bm_calibration_samples=512, torch=torch.__version__), indent=1))
     print(f"{len(jobs)} models, {len(configs())} settings each, {args.workers} workers")
     with Pool(args.workers) as pool:
